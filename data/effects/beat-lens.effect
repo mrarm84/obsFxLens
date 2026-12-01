@@ -1,0 +1,278 @@
+// Beat Lens shaders: variable-radius bokeh defocus with up to 4 focus lenses (shape, optics, beat-driven focus).
+
+uniform float4x4 ViewProj;
+uniform texture2d image;     // full-res input (gamma)
+uniform texture2d half_tex;  // half-res linear copy of the input
+uniform texture2d blur_tex;  // half-res bokeh result (linear)
+
+uniform float2 size;         // full-res pixels
+uniform float  max_coc;      // max blur radius, full-res px
+uniform float  bg_defocus;   // 0..1 background blur
+uniform int    bokeh_shape;  // 0 disc, 1 blades, 2 anamorphic, 3 swirly, 4 donut, 5 soft
+uniform float  blades;
+uniform float  blade_rot;
+uniform float  shape_amt;
+uniform float  highlight;
+uniform float  highlight_thr;
+uniform int    samples;
+uniform float  show_overlay;
+uniform float4 flash;        // full, bass, mid, high beat flashes 0..1
+
+// per lens: a = cx, cy, radius (frame heights), feather
+//           b = aspect, angle (rad), shape (0 off, 1 ellipse, 2 band), mode (+1 focus, -1 blur spot)
+//           c = focus 0..1, magnification, distortion, chromatic aberration
+//           d = rim, overlay hue, 0, 0
+uniform float4 L0a; uniform float4 L0b; uniform float4 L0c; uniform float4 L0d;
+uniform float4 L1a; uniform float4 L1b; uniform float4 L1c; uniform float4 L1d;
+uniform float4 L2a; uniform float4 L2b; uniform float4 L2c; uniform float4 L2d;
+uniform float4 L3a; uniform float4 L3b; uniform float4 L3c; uniform float4 L3d;
+
+sampler_state lin_s {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData v_out;
+	v_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	v_out.uv  = v_in.uv;
+	return v_out;
+}
+
+/* ---------------- helpers ---------------- */
+
+float3 to_lin(float3 c) { return pow(max(c, 0.0), 2.2); }
+float3 to_gam(float3 c) { return pow(max(c, 0.0), 1.0 / 2.2); }
+
+float hash12(float2 p)
+{
+	float3 p3 = frac(float3(p.x, p.y, p.x) * 0.1031);
+	p3 += dot(p3, p3.yzx + 33.33);
+	return frac((p3.x + p3.y) * p3.z);
+}
+
+float3 hue3(float h)
+{
+	return saturate(abs(frac(h + float3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0);
+}
+
+// normalized shape distance: 1 = on the lens edge
+float lens_dn(float2 uv, float4 a, float4 b)
+{
+	float2 q = (uv - a.xy) * float2(size.x / size.y, 1.0);
+	float s = sin(b.y), c = cos(b.y);
+	q = float2(c * q.x + s * q.y, -s * q.x + c * q.y);
+	float r = max(a.z, 1e-4);
+	if (b.z > 1.5)
+		return abs(q.y) / r;
+	return length(q / float2(r * max(b.x, 0.05), r));
+}
+
+float lens_w(float dn, float feather)
+{
+	return 1.0 - smoothstep(1.0 - max(feather, 0.002), 1.0, dn);
+}
+
+// circle of confusion (full-res px) at a screen uv
+void coc_lens(float2 uv, float4 a, float4 b, float4 c, inout float focus, inout float spot)
+{
+	if (b.z < 0.5)
+		return;
+	float w = lens_w(lens_dn(uv, a, b), a.w);
+	if (b.w > 0.0)
+		focus = max(focus, w * c.x);
+	else
+		spot = max(spot, w * (1.0 - c.x));
+}
+
+float coc_at(float2 uv)
+{
+	float focus = 0.0, spot = 0.0;
+	coc_lens(uv, L0a, L0b, L0c, focus, spot);
+	coc_lens(uv, L1a, L1b, L1c, focus, spot);
+	coc_lens(uv, L2a, L2b, L2c, focus, spot);
+	coc_lens(uv, L3a, L3b, L3c, focus, spot);
+	return max_coc * max(bg_defocus * (1.0 - focus), spot);
+}
+
+// lens optics: magnification + barrel distortion warp the sampling uv; chromatic aberration offset
+void warp_lens(float2 uv, float4 a, float4 b, float4 c, inout float2 src, inout float2 ca)
+{
+	if (b.z < 0.5)
+		return;
+	float dn = lens_dn(uv, a, b);
+	float w = lens_w(dn, a.w);
+	if (w <= 0.0)
+		return;
+	float d2 = min(dn * dn, 1.0);
+	float sc = (1.0 + c.z * d2) / max(c.y, 0.1);
+	src = a.xy + (src - a.xy) * lerp(1.0, sc, w);
+	ca += (uv - a.xy) * (c.w * 0.04 * w * d2);
+}
+
+float2 warp_all(float2 uv, out float2 ca)
+{
+	float2 src = uv;
+	ca = float2(0.0, 0.0);
+	warp_lens(uv, L0a, L0b, L0c, src, ca);
+	warp_lens(uv, L1a, L1b, L1c, src, ca);
+	warp_lens(uv, L2a, L2b, L2c, src, ca);
+	warp_lens(uv, L3a, L3b, L3c, src, ca);
+	return src;
+}
+
+// rim light / edge vignette and editor overlay for one lens
+void deco_lens(float2 uv, float4 a, float4 b, float4 c, float4 d, inout float3 col)
+{
+	if (b.z < 0.5)
+		return;
+	float dn = lens_dn(uv, a, b);
+	float rpx = a.z * size.y;
+	float epx = (dn - 1.0) * rpx;
+	if (d.x > 0.0) {
+		float inside = 1.0 - smoothstep(-1.0, 1.0, epx);
+		col *= 1.0 - d.x * 0.45 * smoothstep(0.55, 1.0, dn) * inside;
+		float ring = exp(-epx * epx / 3.0);
+		col += d.x * 0.55 * ring;
+	}
+	if (show_overlay > 0.5) {
+		float ln = 1.0 - smoothstep(0.6, 1.6, abs(epx));
+		float3 lc = hue3(d.y) * (0.35 + 0.65 * c.x);
+		col = lerp(col, lc, ln * 0.9);
+		float2 p = (uv - a.xy) * size;
+		float cr = (abs(p.x) < 1.0 && abs(p.y) < 8.0) || (abs(p.y) < 1.0 && abs(p.x) < 8.0) ? 1.0 : 0.0;
+		col = lerp(col, lc, cr);
+	}
+}
+
+/* ---------------- passes ---------------- */
+
+float4 PSDownsample(VertData v_in) : TARGET
+{
+	float4 c = image.Sample(lin_s, v_in.uv);
+	return float4(to_lin(c.rgb), c.a);
+}
+
+float4 PSBokeh(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float coc = coc_at(uv);
+	float2 ca;
+	float2 base = warp_all(uv, ca);
+	if (coc < 0.6)
+		return half_tex.SampleLevel(lin_s, base, 0);
+
+	float2 rd = (uv - 0.5) * float2(size.x / size.y, 1.0);
+	float rl = length(rd);
+	float2 rdir = rl > 1e-4 ? rd / rl : float2(1.0, 0.0);
+	float jitter = hash12(uv * size) * 6.2831853;
+	float seg = 6.2831853 / max(blades, 3.0);
+	float poly_k = cos(3.14159265 / max(blades, 3.0));
+	float2 step_uv = coc / size;
+
+	int n = max(samples, 8);
+	float fn = (float)n;
+	float4 acc = float4(0.0, 0.0, 0.0, 0.0);
+	float wsum = 0.0;
+	for (int i = 0; i < n; i++) {
+		float fi = ((float)i + 0.5) / fn;
+		float th = (float)i * 2.39996323 + jitter;
+		float rr = bokeh_shape == 4 ? sqrt(lerp(0.42, 1.0, fi)) : sqrt(fi);
+		float w = 1.0;
+		if (bokeh_shape == 1) {
+			float aa = (frac((th - blade_rot) / seg) - 0.5) * seg;
+			rr *= poly_k / cos(aa);
+		}
+		float2 o = float2(cos(th), sin(th)) * rr;
+		if (bokeh_shape == 2)
+			o.x *= 1.0 - 0.55 * shape_amt;
+		else if (bokeh_shape == 3)
+			o -= rdir * dot(o, rdir) * (shape_amt * saturate(rl * 1.4));
+		else if (bokeh_shape == 4)
+			w = lerp(0.6, 1.2, rr);
+		else if (bokeh_shape == 5)
+			w = exp(-rr * rr * 3.0);
+
+		float4 s = half_tex.SampleLevel(lin_s, base + o * step_uv, 0);
+		float lum = dot(s.rgb, float3(0.2126, 0.7152, 0.0722));
+		float x = saturate((lum - highlight_thr) / max(1.0 - highlight_thr, 0.01));
+		w *= 1.0 + highlight * 24.0 * x * x;
+		acc += float4(s.rgb * s.a, s.a) * w;
+		wsum += w;
+	}
+	float alpha = acc.a / max(wsum, 1e-5);
+	float3 rgb = acc.rgb / max(acc.a, 1e-5);
+	return float4(rgb, alpha);
+}
+
+float4 PSComposite(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float coc = coc_at(uv);
+	float2 ca;
+	float2 base = warp_all(uv, ca);
+
+	float4 sg = image.Sample(lin_s, base);
+	float3 sharp = float3(image.Sample(lin_s, base + ca).r, sg.g, image.Sample(lin_s, base - ca).b);
+	float4 col = float4(sharp, sg.a);
+
+	float t = smoothstep(0.4, 2.5, coc);
+	if (t > 0.0) {
+		float4 bg = blur_tex.Sample(lin_s, uv);
+		float3 bl = to_gam(float3(blur_tex.Sample(lin_s, uv + ca).r, bg.g, blur_tex.Sample(lin_s, uv - ca).b));
+		col = lerp(col, float4(bl, bg.a), t);
+	}
+
+	float3 c3 = col.rgb;
+	deco_lens(uv, L0a, L0b, L0c, L0d, c3);
+	deco_lens(uv, L1a, L1b, L1c, L1d, c3);
+	deco_lens(uv, L2a, L2b, L2c, L2d, c3);
+	deco_lens(uv, L3a, L3b, L3c, L3d, c3);
+
+	if (show_overlay > 0.5) {
+		float2 p = uv * size;
+		for (int k = 0; k < 4; k++) {
+			float2 o = p - float2(12.0 + (float)k * 22.0, 12.0);
+			if (o.x >= 0.0 && o.y >= 0.0 && o.x < 16.0 && o.y < 16.0) {
+				float f = k == 0 ? flash.x : (k == 1 ? flash.y : (k == 2 ? flash.z : flash.w));
+				c3 = lerp(float3(0.1, 0.1, 0.1), hue3(0.15 + (float)k * 0.2), 0.15 + 0.85 * f);
+				col.a = 1.0;
+			}
+		}
+	}
+	return float4(saturate(c3), col.a);
+}
+
+technique Downsample
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSDownsample(v_in);
+	}
+}
+
+technique Bokeh
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSBokeh(v_in);
+	}
+}
+
+technique Composite
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSComposite(v_in);
+	}
+}

@@ -1,0 +1,46 @@
+cmake_minimum_required(VERSION 3.20)
+project(beat-lens LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# deps/ next to this file, or the shared one of the parent folder
+if(EXISTS ${CMAKE_SOURCE_DIR}/deps/obs-studio)
+  set(DEPS ${CMAKE_SOURCE_DIR}/deps)
+else()
+  set(DEPS ${CMAKE_SOURCE_DIR}/../deps)
+endif()
+set(LIBOBS_INCLUDE ${DEPS}/obs-studio/libobs CACHE PATH "libobs headers")
+set(OBS_LIB ${DEPS}/obslib/obs.lib CACHE FILEPATH "obs import library")
+set(OPENCV_ROOT ${DEPS}/opencv/build CACHE PATH "OpenCV prebuilt root (tests only)")
+
+set(COMMON_DEFS NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+
+add_library(beat-lens MODULE src/beat-lens.cpp src/beat-detector.cpp src/beat-detector.hpp)
+target_include_directories(beat-lens PRIVATE ${LIBOBS_INCLUDE})
+target_link_libraries(beat-lens PRIVATE ${OBS_LIB})
+target_compile_definitions(beat-lens PRIVATE ${COMMON_DEFS})
+target_compile_options(beat-lens PRIVATE /utf-8 /W3 /wd4244 /wd4267 /wd4996)
+set_target_properties(beat-lens PROPERTIES PREFIX "")
+
+# offline beat detector test (no OBS needed)
+add_executable(beat-test tests/beat-test.cpp src/beat-detector.cpp)
+target_compile_definitions(beat-test PRIVATE ${COMMON_DEFS})
+
+# headless libobs render harness (needs OpenCV for PNG I/O)
+option(BEATLENS_HARNESS "Build headless render harness" ON)
+if(BEATLENS_HARNESS AND EXISTS ${OPENCV_ROOT}/include)
+  add_executable(lens-harness tests/harness.cpp)
+  target_include_directories(lens-harness PRIVATE ${LIBOBS_INCLUDE} ${OPENCV_ROOT}/include)
+  target_link_libraries(lens-harness PRIVATE ${OBS_LIB} ${OPENCV_ROOT}/x64/vc16/lib/opencv_world510.lib)
+  target_compile_definitions(lens-harness PRIVATE ${COMMON_DEFS})
+  target_compile_options(lens-harness PRIVATE /utf-8 /wd4244 /wd4267)
+  add_executable(montage tests/montage.cpp)
+  target_include_directories(montage PRIVATE ${OPENCV_ROOT}/include)
+  target_link_libraries(montage PRIVATE ${OPENCV_ROOT}/x64/vc16/lib/opencv_world510.lib)
+  add_executable(make-scene tests/make-scene.cpp)
+  target_include_directories(make-scene PRIVATE ${OPENCV_ROOT}/include)
+  target_link_libraries(make-scene PRIVATE ${OPENCV_ROOT}/x64/vc16/lib/opencv_world510.lib)
+  add_custom_command(TARGET lens-harness POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${OPENCV_ROOT}/x64/vc16/bin/opencv_world510.dll $<TARGET_FILE_DIR:lens-harness>)
+endif()

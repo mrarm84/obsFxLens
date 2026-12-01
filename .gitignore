@@ -1,0 +1,4 @@
+build/
+deps/
+tests/out/
+tests/scene.png
